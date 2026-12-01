@@ -77,25 +77,49 @@ fn bin_hdr(bytes: &[u8], min_len: usize) -> Result<(usize, usize, usize), Error>
     Ok((hdr, data_off, data_size))
 }
 
-/// Bounds-checked view of a SEC2 booter (`booter_load.bin` / `booter_unload.bin`).
-#[derive(Clone, Copy, Debug)]
-pub struct HsBooter<'a> {
-    image: &'a [u8],
-    signatures: &'a [u8],
-    sig_count: u32,
-    sig_base_img: u32,
-    imem_base_img: u32,
-    imem_size: u32,
-    dmem_base_img: u32,
-    dmem_size: u32,
-    fuse_ver: u32,
-    engine_id: u32,
-    ucode_id: u32,
+/// One HS falcon load: code+data bytes with their production signatures and the
+/// placement the SEC2 boot programs (`struct ga102_hsfw` / `hsfw_boot()` of PR #25).
+/// [`HsFalconImage::parse_booter`] builds one from a booter container, and
+/// [`crate::gpu::gsp_fwsec::Vbios::fwsec`] from the FWSEC ucode of a VBIOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HsFalconImage<'a> {
+    /// Code+data bytes, placed at `imem_base_img` (IMEM) and `dmem_base_img` (DMEM).
+    pub image: &'a [u8],
+    /// `sig_count` production signatures, [`HS_SIGNATURE_BYTES`] each.
+    pub signatures: &'a [u8],
+    pub sig_count: u32,
+    /// Offset of the signature inside the image's DMEM (`patch_loc`, or the FWSEC PKC).
+    pub sig_base_img: u32,
+    /// Instruction memory offset within `image` (`app_code_offset`).
+    pub imem_base_img: u32,
+    /// Falcon IMEM address the code lands at (`imem_pb`; 0 for a booter).
+    pub imem_base: u32,
+    pub imem_size: u32,
+    /// Data memory offset within `image` (`os_data_offset`).
+    pub dmem_base_img: u32,
+    /// Falcon DMEM address the data lands at (`dmem_pb`; 0 for a booter).
+    pub dmem_base: u32,
+    /// DMEM bytes to load. May exceed the bytes after `dmem_base_img` in `image` (the
+    /// FWSEC's DMEM is padded to 256 bytes); the loader zero-fills the rest.
+    pub dmem_size: u32,
+    /// Falcon boot address.
+    pub boot_addr: u32,
+    /// Fuse version the signatures are for (booter: `patch_meta.fuse_ver`, 1 = production;
+    /// FWSEC: the `fuse_ver` mask `gsp_fwsec::select_signature_offset` walks).
+    pub fuse_ver: u32,
+    /// Falcon engine the image runs on (`patch_meta.engine_id`, 0x1 = SEC2).
+    pub engine_id: u32,
+    /// Ucode identifier (`patch_meta.ucode_id`, 3 = GSP booter).
+    pub ucode_id: u32,
 }
 
-impl<'a> HsBooter<'a> {
-    /// Validates the headers, patch table and bounds, and borrows the image and signatures.
-    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+/// `HS_SIG_SIZE`: bytes of one HS signature (`96 * 4` in `hsfw_boot()` of PR #25).
+pub const HS_SIGNATURE_BYTES: usize = 384;
+
+impl<'a> HsFalconImage<'a> {
+    /// Validates a SEC2 booter (`booter_load.bin` / `booter_unload.bin`): headers, patch
+    /// table and bounds, and borrows its image and signatures.
+    pub fn parse_booter(bytes: &'a [u8]) -> Result<Self, Error> {
         let (hs, data_off, data_size) = bin_hdr(bytes, MIN_BOOTER_BYTES)?;
         end_of(hs, HS_HDR_READ_BYTES, bytes.len(), Error::BadHeaderOffset)?;
         let sig_off = u32_at(bytes, hs)? as usize;
@@ -132,66 +156,25 @@ impl<'a> HsBooter<'a> {
             sig_count,
             sig_base_img,
             imem_base_img: u32_at(bytes, load_hdr_off + 20)?,
+            imem_base: 0,
             imem_size: u32_at(bytes, load_hdr_off + 24)?,
             dmem_base_img,
+            dmem_base: 0,
             dmem_size: u32_at(bytes, load_hdr_off + 12)?,
+            boot_addr: u32_at(bytes, load_hdr_off + 20)?,
             fuse_ver: patch.fuse_ver,
             engine_id: patch.engine_id,
             ucode_id: patch.ucode_id,
         })
     }
 
-    /// The Falcon code+data bytes, loaded at `imem_base_img` / `dmem_base_img`.
-    pub const fn image(&self) -> &'a [u8] {
-        self.image
-    }
-    /// All production signatures, `sig_count` of `sig_size()` bytes.
-    pub const fn signatures(&self) -> &'a [u8] {
-        self.signatures
-    }
-    pub const fn sig_count(&self) -> u32 {
-        self.sig_count
-    }
     /// Bytes per signature (`sig_size / num_sigs`, 384 on 580.178.04 GA102).
     pub const fn sig_size(&self) -> usize {
         self.signatures.len() / self.sig_count as usize
     }
-    /// Offset of the signature inside the image's DMEM (`patch_loc`).
-    pub const fn sig_base_img(&self) -> u32 {
-        self.sig_base_img
-    }
-    /// `patch_loc - os_data_offset`: where the signature lands in the Falcon's DMEM.
+    /// `sig_base_img - dmem_base_img`: where the signature lands in the Falcon's DMEM.
     pub const fn dmem_sign(&self) -> u32 {
         self.sig_base_img - self.dmem_base_img
-    }
-    /// Instruction memory base within the image (`app[0].app_code_offset`); also the boot address.
-    pub const fn imem_base_img(&self) -> u32 {
-        self.imem_base_img
-    }
-    pub const fn imem_size(&self) -> u32 {
-        self.imem_size
-    }
-    /// Data memory base within the image (`os_data_offset`).
-    pub const fn dmem_base_img(&self) -> u32 {
-        self.dmem_base_img
-    }
-    pub const fn dmem_size(&self) -> u32 {
-        self.dmem_size
-    }
-    pub const fn boot_addr(&self) -> u32 {
-        self.imem_base_img
-    }
-    /// Fuse version the signatures are for (`patch_meta.fuse_ver`, 1 = production).
-    pub const fn fuse_ver(&self) -> u32 {
-        self.fuse_ver
-    }
-    /// Falcon engine the booter runs on (`patch_meta.engine_id`, 0x1 = SEC2).
-    pub const fn engine_id(&self) -> u32 {
-        self.engine_id
-    }
-    /// Ucode identifier (`patch_meta.ucode_id`, 3 = GSP booter).
-    pub const fn ucode_id(&self) -> u32 {
-        self.ucode_id
     }
 }
 
@@ -325,8 +308,8 @@ mod tests {
         buf
     }
 
-    fn load_booter(bytes: &[u8]) -> Result<HsBooter<'_>, Error> {
-        HsBooter::parse(bytes)
+    fn load_booter(bytes: &[u8]) -> Result<HsFalconImage<'_>, Error> {
+        HsFalconImage::parse_booter(bytes)
     }
 
     #[test]
@@ -334,19 +317,19 @@ mod tests {
         let sigs = vec![0x5au8; 2 * SIG_SIZE];
         let buf = build_booter(&sigs, 0x400, 0x310, 2);
         let b = load_booter(&buf).unwrap();
-        assert_eq!(b.image().len(), 0x400);
-        assert!(b.image().iter().all(|&x| x == 0xa5));
-        assert_eq!(b.signatures(), &sigs[..]);
-        assert_eq!(b.sig_count(), 2);
+        assert_eq!(b.image.len(), 0x400);
+        assert!(b.image.iter().all(|&x| x == 0xa5));
+        assert_eq!(b.signatures, &sigs[..]);
+        assert_eq!(b.sig_count, 2);
         assert_eq!(b.sig_size(), SIG_SIZE);
-        assert_eq!(b.sig_base_img(), 0x310);
+        assert_eq!(b.sig_base_img, 0x310);
         assert_eq!(b.dmem_sign(), 0x10);
-        assert_eq!(b.imem_base_img(), 0x100);
-        assert_eq!(b.imem_size(), 0x200);
-        assert_eq!(b.dmem_base_img(), 0x300);
-        assert_eq!(b.dmem_size(), 0x100);
-        assert_eq!(b.boot_addr(), 0x100);
-        assert_eq!((b.fuse_ver(), b.engine_id(), b.ucode_id()), (1, 0x1, 3));
+        assert_eq!(b.imem_base_img, 0x100);
+        assert_eq!(b.imem_size, 0x200);
+        assert_eq!(b.dmem_base_img, 0x300);
+        assert_eq!(b.dmem_size, 0x100);
+        assert_eq!(b.boot_addr, 0x100);
+        assert_eq!((b.fuse_ver, b.engine_id, b.ucode_id), (1, 0x1, 3));
     }
 
     #[test]
@@ -428,20 +411,20 @@ mod tests {
         let unload = fs::read(format!("{dir}/booter_unload.bin")).unwrap();
         let boot = fs::read(format!("{dir}/bootloader.bin")).unwrap();
 
-        let b = HsBooter::parse(&load).unwrap();
-        assert_eq!((load.len(), b.image().len()), (61304, 60416));
-        assert_eq!((b.sig_count(), b.sig_size()), (2, 384));
-        assert_eq!((b.sig_base_img(), b.dmem_sign()), (0x8a10, 0x10));
-        assert_eq!((b.fuse_ver(), b.engine_id(), b.ucode_id()), (1, 0x1, 3));
-        assert_eq!((b.imem_base_img(), b.imem_size()), (0x100, 0x8900));
-        assert_eq!((b.dmem_base_img(), b.dmem_size()), (0x8a00, 0x6200));
+        let b = HsFalconImage::parse_booter(&load).unwrap();
+        assert_eq!((load.len(), b.image.len()), (61304, 60416));
+        assert_eq!((b.sig_count, b.sig_size()), (2, 384));
+        assert_eq!((b.sig_base_img, b.dmem_sign()), (0x8a10, 0x10));
+        assert_eq!((b.fuse_ver, b.engine_id, b.ucode_id), (1, 0x1, 3));
+        assert_eq!((b.imem_base_img, b.imem_size), (0x100, 0x8900));
+        assert_eq!((b.dmem_base_img, b.dmem_size), (0x8a00, 0x6200));
 
-        let u = HsBooter::parse(&unload).unwrap();
-        assert_eq!((unload.len(), u.image().len()), (41080, 40192));
-        assert_eq!((u.sig_count(), u.sig_size()), (2, 384));
-        assert_eq!((u.sig_base_img(), u.dmem_sign()), (0x5010, 0x10));
-        assert_eq!((u.imem_base_img(), u.imem_size()), (0x100, 0x4f00));
-        assert_eq!((u.dmem_base_img(), u.dmem_size()), (0x5000, 0x4d00));
+        let u = HsFalconImage::parse_booter(&unload).unwrap();
+        assert_eq!((unload.len(), u.image.len()), (41080, 40192));
+        assert_eq!((u.sig_count, u.sig_size()), (2, 384));
+        assert_eq!((u.sig_base_img, u.dmem_sign()), (0x5010, 0x10));
+        assert_eq!((u.imem_base_img, u.imem_size), (0x100, 0x4f00));
+        assert_eq!((u.dmem_base_img, u.dmem_size), (0x5000, 0x4d00));
 
         let r = RiscvBootloader::parse(&boot).unwrap();
         assert_eq!((boot.len(), r.image().len()), (24684, 24576));

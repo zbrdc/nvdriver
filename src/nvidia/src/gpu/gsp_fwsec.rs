@@ -4,11 +4,13 @@
 //! `s_vbiosPatchInterfaceData` and `kgspExecuteFwsec_TU102` in
 //! `kernel_gsp_frts_tu102.c` (NVIDIA open-gpu-kernel-modules, tag 580.178.04, MIT).
 //!
-//! The FWSEC ucode itself comes from the GPU VBIOS, which this tree does not carry,
-//! so the pieces implemented here are the ones that can be checked offline: the
+//! The FWSEC ucode itself comes from the GPU VBIOS, which this tree does not carry:
+//! [`Vbios`] walks a BAR0 PROM shadow to it (after `vbios_load()` and `fwsec_build()` of
+//! nvdriver PR #25, MIT). The rest is the pieces that can be checked offline: the
 //! command encoding, the DMEM interface patch, the signature-selection loop, and the
 //! post-run FRTS/WPR2 result check. Booting FWSEC on SEC2 is not wired up yet.
 
+use crate::gpu::gsp_boot_images::{HsFalconImage, HS_SIGNATURE_BYTES};
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -327,6 +329,226 @@ pub fn verify_frts_wpr2(
     Ok(())
 }
 
+// ----------------------------------------------------------------------------
+// The FWSEC ucode in the VBIOS: `vbios_load()` and `fwsec_build()` of PR #25, after
+// nouveau's `subdev/bios/{image,bit,fwsec}.c`.
+
+/// `vbios_load()` reads the VBIOS from BAR0 `0x300000` with the ROM shadow off.
+pub const VBIOS_SHADOW_BYTES: usize = 0x100_000;
+
+/// Application id of FWSEC in the BIT 'p' falcon ucode table.
+const FALCON_APP_FWSEC: u8 = 0x85;
+
+/// A step of the VBIOS walk or the FWSEC descriptor read that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VbiosError {
+    /// A structure the walk follows runs past the end of the shadow.
+    Truncated,
+    /// No `0xaa55` at offset 0.
+    NoRomSignature,
+    /// No BIT table (`ff b8 "BIT"`).
+    NoBitTable,
+    /// No BIT 'p' (falcon ucode) table of version 2.4 or later.
+    NoFalconUcodeTable,
+    /// The falcon ucode table has no FWSEC (app 0x85) entry.
+    NoFwsec,
+    /// The FWSEC descriptor is not version 3 with bit 0 set; the version found.
+    BadFwsecVersion(u32),
+    /// The FWSEC image or signatures run past the shadow or into each other.
+    BadFwsecBounds,
+}
+
+fn u8_at(bytes: &[u8], at: usize) -> Result<u8, VbiosError> {
+    bytes.get(at).copied().ok_or(VbiosError::Truncated)
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> Result<u16, VbiosError> {
+    let b = bytes.get(at..at + 2).ok_or(VbiosError::Truncated)?;
+    Ok(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Result<u32, VbiosError> {
+    let b = bytes.get(at..at + 4).ok_or(VbiosError::Truncated)?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// A GA102 VBIOS as read into the BAR0 PROM shadow ([`VBIOS_SHADOW_BYTES`]): its PCI
+/// images, its BIT tables and the falcon ucode table entry of FWSEC. Zero-allocation;
+/// borrows the shadow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vbios<'a> {
+    bytes: &'a [u8],
+    /// Size of the first PCI image, which carries the BIT tables.
+    image0_size: usize,
+    /// Offset of the first type-0xe0 (EFI) image, where pointers at or beyond `image0_size` land.
+    imaged_addr: usize,
+    /// Offset of the FWSEC descriptor in the shadow.
+    fwsec_desc: usize,
+}
+
+impl<'a> Vbios<'a> {
+    /// Checks the ROM signature, walks the PCI images (at most 16) to the first EFI image,
+    /// finds the BIT table, its 'p' entry and the FWSEC (app 0x85) entry of the falcon
+    /// ucode table. Every step PR #25's first on-silicon GA102 boot took.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, VbiosError> {
+        if u16_at(bytes, 0).ok() != Some(0xaa55) {
+            return Err(VbiosError::NoRomSignature);
+        }
+        let mut base = 0usize;
+        let mut image0_size = 0usize;
+        let mut imaged_addr = 0usize;
+        for i in 0..16 {
+            let Some(sig) = u16_at(bytes, base).ok() else {
+                break;
+            };
+            if !matches!(sig, 0xaa55 | 0xbb77 | 0x4e56) {
+                break;
+            }
+            let p = base + u16_at(bytes, base + 0x18)? as usize;
+            let mut size = u16_at(bytes, p + 0x10)? as usize * 512;
+            let kind = u8_at(bytes, p + 0x14)?;
+            let mut last = u8_at(bytes, p + 0x15)? & 0x80;
+            // An NVIDIA PCI data extension ("NPDE") after the image carries the real size and last flag.
+            let npde = (p + u16_at(bytes, p + 0xa)? as usize + 0xf) & !0xf;
+            if kind != 0x70 && u32_at(bytes, npde).ok() == Some(0x4544_504e) {
+                size = u16_at(bytes, npde + 8)? as usize * 512;
+                last = u8_at(bytes, npde + 0xa)? & 0x80;
+            }
+            if i == 0 {
+                image0_size = size;
+            } else if kind == 0xe0 && imaged_addr == 0 {
+                imaged_addr = base;
+            }
+            if last != 0 || size == 0 {
+                break;
+            }
+            base += size;
+        }
+        let vb = Self {
+            bytes,
+            image0_size,
+            imaged_addr,
+            fwsec_desc: 0,
+        };
+        let bit = bytes
+            .windows(5)
+            .position(|w| w == [0xff, 0xb8, b'B', b'I', b'T'])
+            .ok_or(VbiosError::NoBitTable)?;
+        let ent_len = u8_at(bytes, bit + 9)? as usize;
+        let ents = u8_at(bytes, bit + 10)?;
+        let mut table = 0usize;
+        for i in 0..ents {
+            let e = bit + 12 + i as usize * ent_len;
+            if u8_at(bytes, e)? == b'p' && u8_at(bytes, e + 1)? == 2 && u16_at(bytes, e + 2)? >= 4 {
+                table = vb.vb32(u16_at(bytes, e + 4)? as usize)? as usize;
+            }
+        }
+        if table == 0 {
+            return Err(VbiosError::NoFalconUcodeTable);
+        }
+        let hdr = vb.vb8(table + 1)? as usize;
+        let len = vb.vb8(table + 2)? as usize;
+        let cnt = vb.vb8(table + 3)?;
+        let mut data = 0usize;
+        for i in 0..cnt {
+            let e = table + hdr + i as usize * len;
+            if vb.vb8(e)? == FALCON_APP_FWSEC {
+                data = vb.vb32(e + 2)? as usize;
+                break;
+            }
+        }
+        if data == 0 {
+            return Err(VbiosError::NoFwsec);
+        }
+        Ok(Self {
+            fwsec_desc: vb.translate(data),
+            ..vb
+        })
+    }
+
+    /// `vb_tr()`: a pointer at or beyond the first image lands in the first EFI image.
+    fn translate(&self, at: usize) -> usize {
+        if at >= self.image0_size && self.imaged_addr != 0 {
+            at - self.image0_size + self.imaged_addr
+        } else {
+            at
+        }
+    }
+
+    /// Byte reads through a translated pointer, as `vb8()`/`vb16()`/`vb32()` do.
+    fn vb8(&self, at: usize) -> Result<u8, VbiosError> {
+        u8_at(self.bytes, self.translate(at))
+    }
+    fn vb32(&self, at: usize) -> Result<u32, VbiosError> {
+        Ok(self.vb8(at)? as u32
+            | (self.vb8(at + 1)? as u32) << 8
+            | (self.vb8(at + 2)? as u32) << 16
+            | (self.vb8(at + 3)? as u32) << 24)
+    }
+
+    /// The shadow this was parsed from.
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+    /// Size of the first PCI image.
+    pub const fn image0_size(&self) -> usize {
+        self.image0_size
+    }
+    /// Offset of the first EFI (0xe0) PCI image, 0 when there is none.
+    pub const fn imaged_addr(&self) -> usize {
+        self.imaged_addr
+    }
+    /// Offset of the FWSEC descriptor in the shadow.
+    pub const fn fwsec_desc(&self) -> usize {
+        self.fwsec_desc
+    }
+
+    /// Offset of the falcon application-interface header in the FWSEC's DMEM: the
+    /// `interface_offset` of [`patch_interface_data`].
+    pub fn fwsec_interface_offset(&self) -> Result<u32, VbiosError> {
+        u32_at(self.bytes, self.fwsec_desc + 12)
+    }
+
+    /// Reads the version-3 FWSEC descriptor into the HS falcon image `fwsec_build()` loads
+    /// on SEC2: IMEM (`imem_ls` bytes for `imem_pb`) followed by DMEM (`dmem_ls` bytes for
+    /// `dmem_pb`, loaded padded to 256 bytes), with the `sig_nr` 384-byte signatures that
+    /// precede it in the descriptor. The boot address is 0.
+    pub fn fwsec(&self) -> Result<HsFalconImage<'a>, VbiosError> {
+        let d = self.fwsec_desc;
+        let hdr = u32_at(self.bytes, d)?;
+        if hdr & 1 == 0 || (hdr >> 8) & 0xff != 3 {
+            return Err(VbiosError::BadFwsecVersion((hdr >> 8) & 0xff));
+        }
+        let pkc = u32_at(self.bytes, d + 8)?;
+        let imem_ls = u32_at(self.bytes, d + 20)?;
+        let dmem_ls = u32_at(self.bytes, d + 32)? as usize;
+        let sig_count = u8_at(self.bytes, d + 39)? as u32;
+        let image = d + (hdr >> 16) as usize;
+        let sigs = d + 0x2c;
+        let image_end = image + imem_ls as usize + dmem_ls;
+        let sigs_end = sigs + sig_count as usize * HS_SIGNATURE_BYTES;
+        if image_end > self.bytes.len() || sigs_end > image {
+            return Err(VbiosError::BadFwsecBounds);
+        }
+        Ok(HsFalconImage {
+            image: &self.bytes[image..image_end],
+            signatures: &self.bytes[sigs..sigs_end],
+            sig_count,
+            sig_base_img: imem_ls + pkc,
+            imem_base_img: 0,
+            imem_base: u32_at(self.bytes, d + 16)?,
+            imem_size: imem_ls,
+            dmem_base_img: imem_ls,
+            dmem_base: u32_at(self.bytes, d + 28)?,
+            dmem_size: (dmem_ls as u32 + 0xff) & !0xff,
+            boot_addr: 0,
+            fuse_ver: u16_at(self.bytes, d + 40)? as u32,
+            engine_id: u16_at(self.bytes, d + 36)? as u32,
+            ucode_id: u8_at(self.bytes, d + 38)? as u32,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +689,144 @@ mod tests {
         assert_eq!(
             select_signature_offset(1, 0b11, 0x1000, 0x1000),
             Err(NvStatus(0x1c))
+        );
+    }
+
+    /// A VBIOS shadow in the layout `vbios_load()` walks: an x86 image of 0x1000 bytes, an
+    /// EFI (0xe0) image after it, a BIT table whose 'p' entry points at a falcon ucode
+    /// table with one app 0x85, and a version-3 FWSEC descriptor at `desc` (0x400 bytes,
+    /// two signatures after byte 44) followed by 0x100 bytes of IMEM and 0x3c0 of DMEM.
+    fn vbios(desc: usize) -> Vec<u8> {
+        fn put16(v: &mut [u8], at: usize, x: u16) {
+            v[at..at + 2].copy_from_slice(&x.to_le_bytes());
+        }
+        fn put32(v: &mut [u8], at: usize, x: u32) {
+            v[at..at + 4].copy_from_slice(&x.to_le_bytes());
+        }
+        let mut v = vec![0u8; 0x4000];
+        put16(&mut v, 0, 0xaa55);
+        put16(&mut v, 0x18, 0x40);
+        put16(&mut v, 0x4a, 0x10); // no "NPDE" at the aligned end of the PCI data
+        put16(&mut v, 0x50, 8); // 8 * 512 bytes
+        v[0x54] = 0x00; // x86 image
+        v[0x55] = 0x00; // not the last image
+        put16(&mut v, 0x1000, 0xbb77);
+        put16(&mut v, 0x1018, 0x40);
+        put16(&mut v, 0x1050, 8);
+        v[0x1054] = 0xe0; // EFI image
+        v[0x1055] = 0x80; // last image
+        v[0x100..0x105].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T']);
+        v[0x109] = 0x0c; // BIT entry length
+        v[0x10a] = 1; // one entry
+        v[0x10c] = b'p'; // falcon ucode table
+        v[0x10d] = 2; // version
+        put16(&mut v, 0x10e, 4);
+        put16(&mut v, 0x110, 0x180); // where the falcon ucode table pointer lives
+        put32(&mut v, 0x180, 0x200); // the table
+        v[0x200] = 1; // table version
+        v[0x201] = 4; // header length
+        v[0x202] = 8; // entry length
+        v[0x203] = 1; // one application
+        v[0x204] = 0x85; // FWSEC
+        put32(&mut v, 0x206, desc as u32);
+        put32(&mut v, desc, (0x400 << 16) | (3 << 8) | 1);
+        put32(&mut v, desc + 8, 0x40); // pkc: signature at DMEM + 0x40
+        put32(&mut v, desc + 12, 0x80); // interface header at DMEM + 0x80
+        put32(&mut v, desc + 16, 0x1000); // imem_pb
+        put32(&mut v, desc + 20, 0x100); // imem_ls
+        put32(&mut v, desc + 28, 0x2000); // dmem_pb
+        put32(&mut v, desc + 32, 0x3c0); // dmem_ls
+        put16(&mut v, desc + 36, 1); // engine: SEC2
+        v[desc + 38] = 0x21; // ucode id
+        v[desc + 39] = 2; // two signatures
+        put16(&mut v, desc + 40, 3); // fuse versions 0 and 1
+        for i in 0..2 * HS_SIGNATURE_BYTES {
+            v[desc + 0x2c + i] = 0xa5;
+        }
+        for i in 0..0x4c0 {
+            v[desc + 0x400 + i] = i as u8;
+        }
+        v
+    }
+
+    #[test]
+    fn vbios_walk_finds_fwsec_and_builds_its_falcon_image() {
+        let v = vbios(0x300);
+        let bios = Vbios::parse(&v).unwrap();
+        assert_eq!(
+            (bios.image0_size(), bios.imaged_addr(), bios.fwsec_desc()),
+            (0x1000, 0x1000, 0x300)
+        );
+        let fw = bios.fwsec().unwrap();
+        assert_eq!(fw.image, &v[0x700..0xbc0]);
+        assert_eq!(fw.signatures, &v[0x32c..0x62c]);
+        assert_eq!((fw.sig_count, fw.sig_size()), (2, 384));
+        assert_eq!((fw.sig_base_img, fw.dmem_sign()), (0x140, 0x40));
+        assert_eq!(
+            (fw.imem_base_img, fw.imem_base, fw.imem_size),
+            (0, 0x1000, 0x100)
+        );
+        assert_eq!(
+            (fw.dmem_base_img, fw.dmem_base, fw.dmem_size),
+            (0x100, 0x2000, 0x400)
+        );
+        assert_eq!(
+            (fw.boot_addr, fw.fuse_ver, fw.engine_id, fw.ucode_id),
+            (0, 3, 1, 0x21)
+        );
+
+        // The DMEM as loaded (padded to 256 bytes) is what patch_interface_data patches.
+        let iface = bios.fwsec_interface_offset().unwrap();
+        assert_eq!(iface, 0x80);
+        let mut dmem = vec![0u8; fw.dmem_size as usize];
+        dmem[..0x3c0].copy_from_slice(&fw.image[fw.dmem_base_img as usize..]);
+        dmem[0x80..0x84].copy_from_slice(&[1, 4, 8, 2]); // interface header, two entries
+        dmem[0x84..0x88].copy_from_slice(&1u32.to_le_bytes()); // another entry
+        dmem[0x8c..0x90].copy_from_slice(&INTERFACE_ENTRY_ID_DMEMMAPPER.to_le_bytes());
+        dmem[0x90..0x94].copy_from_slice(&0x200u32.to_le_bytes()); // mapper at DMEM + 0x200
+        dmem[0x208..0x20c].copy_from_slice(&0x280u32.to_le_bytes()); // command buffer at +0x280
+        let mut cmd = [0u8; 48];
+        FrtsCmd::new(0x1_0000_0000).write(&mut cmd).unwrap();
+        patch_interface_data(&mut dmem, FWSEC_CMD_FRTS, &cmd, iface).unwrap();
+        assert_eq!(&dmem[0x22c..0x230], &FWSEC_CMD_FRTS.to_le_bytes());
+        assert_eq!(&dmem[0x280..0x2b0], &cmd);
+    }
+
+    #[test]
+    fn vbios_walk_names_the_step_that_failed() {
+        assert_eq!(
+            Vbios::parse(&vbios(0x300)[..0x10]),
+            Err(VbiosError::Truncated)
+        );
+        let mut v = vbios(0x300);
+        v[0] = 0;
+        assert_eq!(Vbios::parse(&v), Err(VbiosError::NoRomSignature));
+        let mut v = vbios(0x300);
+        v[0x101] = 0;
+        assert_eq!(Vbios::parse(&v), Err(VbiosError::NoBitTable));
+        let mut v = vbios(0x300);
+        v[0x10d] = 1; // 'p' entry of another version
+        assert_eq!(Vbios::parse(&v), Err(VbiosError::NoFalconUcodeTable));
+        let mut v = vbios(0x300);
+        v[0x204] = 0x84;
+        assert_eq!(Vbios::parse(&v), Err(VbiosError::NoFwsec));
+        let mut v = vbios(0x300);
+        v[0x301] = 2; // descriptor version
+        assert_eq!(
+            Vbios::parse(&v).unwrap().fwsec(),
+            Err(VbiosError::BadFwsecVersion(2))
+        );
+        let mut v = vbios(0x300);
+        v[0x314..0x318].copy_from_slice(&0xffff_0000u32.to_le_bytes()); // imem_ls
+        assert_eq!(
+            Vbios::parse(&v).unwrap().fwsec(),
+            Err(VbiosError::BadFwsecBounds)
+        );
+        let mut v = vbios(0x300);
+        v[0x327] = 9; // nine signatures would run into the image
+        assert_eq!(
+            Vbios::parse(&v).unwrap().fwsec(),
+            Err(VbiosError::BadFwsecBounds)
         );
     }
 }
