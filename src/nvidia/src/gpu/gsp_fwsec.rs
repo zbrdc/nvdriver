@@ -42,14 +42,16 @@ pub const DMEM_MAPPER_INIT_CMD_OFFSET: u32 = 44;
 /// `sizeof(FALCON_APPLICATION_INTERFACE_DMEM_MAPPER_V3)`.
 pub const DMEM_MAPPER_SIZE: u32 = 64;
 
-/// `NV_PBUS_VBIOS_SCRATCH(NV_VBIOS_FWSECLIC_SCRATCH_INDEX_0E)`.
-pub const NV_PBUS_VBIOS_SCRATCH_FWSECLIC_0E: u32 = 0x0000_1438;
-/// `NV_PBUS_VBIOS_SCRATCH(NV_VBIOS_FWSECLIC_SCRATCH_INDEX_15)`.
-pub const NV_PBUS_VBIOS_SCRATCH_FWSECLIC_15: u32 = 0x0000_1454;
-/// `NV_PFB_PRI_MMU_WPR2_ADDR_HI`.
-pub const NV_PFB_PRI_MMU_WPR2_ADDR_HI: u32 = 0x0010_0cd0;
-/// `NV_PFB_PRI_MMU_WPR2_ADDR_LO`.
-pub const NV_PFB_PRI_MMU_WPR2_ADDR_LO: u32 = 0x0010_0cd4;
+/// `NV_PBUS_VBIOS_SCRATCH(0x0E)`, which carries the FRTS error code in bits 31:16.
+///
+/// The names and addresses are taken from the one place this tree already derives them
+/// (`gsp_boot::riscv_reg`, from `_nv041253rm`) instead of being restated here.
+/// `published/turing/tu102/dev_fb.h` puts the WPR2 address at
+/// `NV_PFB_PRI_MMU_WPR2_ADDR_LO/HI` = 0x001FA824 / 0x001FA828; `0x00100CD0` is
+/// `NV_PFB_PRI_MMU_WPR_INFO_INDEX`, not the WPR2 address.
+use crate::gpu::gsp_boot::riscv_reg::{
+    NV_PBUS_VBIOS_SCRATCH_FRTS_ERR, NV_PFB_PRI_MMU_WPR2_ADDR_HI, NV_PFB_PRI_MMU_WPR2_ADDR_LO,
+};
 
 /// `FWSECLIC_READ_VBIOS_DESC` (24 bytes): `version`, `size`, `gfwImageOffset`,
 /// `gfwImageSize`, `flags`.
@@ -134,7 +136,8 @@ impl FrtsRegionDesc {
     }
 }
 
-/// `FWSECLIC_FRTS_CMD` (44 bytes): the VBIOS descriptor followed by the FRTS region.
+/// `FWSECLIC_FRTS_CMD`: the VBIOS descriptor followed by the FRTS region. Its fields are
+/// 44 bytes, and `sizeof` rounds that to 48 (see [`FrtsCmd::SIZE`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrtsCmd {
     pub read_vbios: ReadVbiosDesc,
@@ -142,7 +145,13 @@ pub struct FrtsCmd {
 }
 
 impl FrtsCmd {
-    pub const SIZE: u32 = ReadVbiosDesc::SIZE + FrtsRegionDesc::SIZE;
+    /// `sizeof(FWSECLIC_FRTS_CMD)` on 64-bit: 24 + 20 bytes of fields, rounded up to the
+    /// struct's 8-byte alignment (`NvU64 gfwImageOffset`) for 48. `s_prepareForFwsec_TU102`
+    /// passes `sizeof(frtsCmd)` as `cmdBufferSize`, so the tail padding is copied to DMEM.
+    pub const SIZE: u32 = 48;
+
+    /// Bytes covered by the two descriptors, i.e. the fields' own sizes.
+    pub const FIELDS_SIZE: u32 = ReadVbiosDesc::SIZE + FrtsRegionDesc::SIZE;
 
     pub const fn new(frts_offset: u64) -> Self {
         Self {
@@ -158,7 +167,10 @@ impl FrtsCmd {
         self.read_vbios
             .write(&mut out[..ReadVbiosDesc::SIZE as usize])?;
         self.frts_region
-            .write(&mut out[ReadVbiosDesc::SIZE as usize..])
+            .write(&mut out[ReadVbiosDesc::SIZE as usize..Self::FIELDS_SIZE as usize])?;
+        // `portMemCopy` copies `sizeof(frtsCmd)`: zero the 4 alignment bytes too.
+        out[Self::FIELDS_SIZE as usize..Self::SIZE as usize].fill(0);
+        Some(())
     }
 }
 
@@ -296,7 +308,7 @@ pub fn verify_frts_wpr2(
     io: &mut impl RegisterIo,
     expected_frts_offset: u64,
 ) -> Result<(), NvStatus> {
-    let scratch = io.read32(NV_PBUS_VBIOS_SCRATCH_FWSECLIC_0E)?;
+    let scratch = io.read32(NV_PBUS_VBIOS_SCRATCH_FRTS_ERR)?;
     if (scratch >> 16) != 0 {
         return Err(GENERIC);
     }
@@ -325,7 +337,7 @@ mod tests {
     impl RegisterIo for MockRegs {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             let i = match offset {
-                NV_PBUS_VBIOS_SCRATCH_FWSECLIC_0E => 0,
+                NV_PBUS_VBIOS_SCRATCH_FRTS_ERR => 0,
                 NV_PFB_PRI_MMU_WPR2_ADDR_HI => 1,
                 NV_PFB_PRI_MMU_WPR2_ADDR_LO => 2,
                 _ => 3,
@@ -340,8 +352,9 @@ mod tests {
     #[test]
     fn frts_cmd_matches_580_layout() {
         let cmd = FrtsCmd::new(0x0000_0002_1000_0000);
-        assert_eq!(FrtsCmd::SIZE, 44);
-        let mut buf = [0u8; 44];
+        assert_eq!(FrtsCmd::SIZE, 48);
+        assert_eq!(FrtsCmd::FIELDS_SIZE, 44);
+        let mut buf = [0u8; 48];
         cmd.write(&mut buf).unwrap();
 
         let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
@@ -355,6 +368,7 @@ mod tests {
         assert_eq!(u32_at(32), 0x0021_0000); // frtsOffset >> 12
         assert_eq!(u32_at(36), 0x100); // 1 MiB in 4 KiB
         assert_eq!(u32_at(40), 2); // media FB
+        assert_eq!(&buf[44..48], &[0u8; 4]); // sizeof tail padding
     }
 
     #[test]
@@ -400,36 +414,36 @@ mod tests {
 
     #[test]
     fn interface_patch_sets_init_cmd_and_copies_the_command() {
-        let mut dmem = build_dmem(2, 0x200, 0x300, 44);
+        let mut dmem = build_dmem(2, 0x200, 0x300, 48);
         let cmd = FrtsCmd::new(0x1000_0000);
-        let mut buf = [0u8; 44];
+        let mut buf = [0u8; 48];
         cmd.write(&mut buf).unwrap();
         patch_interface_data(&mut dmem, FWSEC_CMD_FRTS, &buf, 0x100).unwrap();
 
         let init = u32::from_le_bytes(dmem[0x200 + 44..0x200 + 48].try_into().unwrap());
         assert_eq!(init, FWSEC_CMD_FRTS);
-        assert_eq!(&dmem[0x300..0x300 + 44], &buf);
+        assert_eq!(&dmem[0x300..0x300 + 48], &buf);
     }
 
     #[test]
     fn interface_patch_rejects_missing_mapper_and_bad_offsets() {
-        let mut only_one = build_dmem(1, 0x200, 0x300, 44);
+        let mut only_one = build_dmem(1, 0x200, 0x300, 48);
         assert_eq!(
-            patch_interface_data(&mut only_one, FWSEC_CMD_FRTS, &[0u8; 44], 0x100),
+            patch_interface_data(&mut only_one, FWSEC_CMD_FRTS, &[0u8; 48], 0x100),
             Err(NvStatus(0x25))
         );
 
-        let mut no_mapper = build_dmem(2, 0x200, 0x300, 44);
+        let mut no_mapper = build_dmem(2, 0x200, 0x300, 48);
         // point the mapper entry at a non-mapper id
         no_mapper[0x10c..0x110].copy_from_slice(&7u32.to_le_bytes());
         assert_eq!(
-            patch_interface_data(&mut no_mapper, FWSEC_CMD_FRTS, &[0u8; 44], 0x100),
+            patch_interface_data(&mut no_mapper, FWSEC_CMD_FRTS, &[0u8; 48], 0x100),
             Err(NvStatus(0x25))
         );
 
-        let mut bad = build_dmem(2, 0x200, 0x3f0, 44);
+        let mut bad = build_dmem(2, 0x200, 0x3f0, 48);
         assert_eq!(
-            patch_interface_data(&mut bad, FWSEC_CMD_FRTS, &[0u8; 44], 0x400),
+            patch_interface_data(&mut bad, FWSEC_CMD_FRTS, &[0u8; 48], 0x400),
             Err(NvStatus(0x1c))
         );
     }
