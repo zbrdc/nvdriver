@@ -871,6 +871,8 @@ pub fn execute_gsp_boot<H: SequencerHost>(
 
 /// ABI-aware variant of [`execute_gsp_boot`]: frames all boot RPCs and `wait_for_rm_init_done`
 /// with either R620 MCTP/NVDM or R580 legacy framing according to `abi`.
+/// [`execute_gsp_boot_with_trigger`] with the RISC-V start the CPU sequencer performs
+/// (`bootstrap_riscv_os_early`).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
@@ -882,20 +884,10 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
     scratch: &mut [u8],
     abi: GspAbiVersion,
 ) -> Result<GspBootOutcome, NvStatus> {
-    if cfg.ring_pages < 2 || scratch.len() < MSG_PAGE_BYTES {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
-    let mut indices = RingIndices::new(cfg.ring_pages);
-
-    // 1. Reset CPU-owned queue pointers and execute architecture-exact RISC-V early bootstrap
-    //    (TU10x/GA100 & GA10x/AD10x: MAILBOX0/1 + FALCON_OS; GH100/GB10x/GB20x: MAILBOX0/1 + BCR + CPUCTL).
-    host.write32(NV_PGSP_QUEUE_HEAD_0, 0)?;
-    host.write32(NV_PGSP_MSGQ_TAIL_0, 0)?;
-    let boot_class =
-        GspBootstrapClass::from_fw_family(plan.fw_family).ok_or(NvStatus::NOT_SUPPORTED)?;
+    let class = GspBootstrapClass::from_fw_family(plan.fw_family).ok_or(NvStatus::NOT_SUPPORTED)?;
     let bootloader = crate::gpu::gsp_ucode::bootloader_for(plan.fw_family);
     let boot_args = GspRiscvBootstrapArgs {
-        class: boot_class,
+        class,
         wpr_meta_dma: cfg.wpr_meta_dma,
         libos_args_dma: cfg.wpr_meta_dma,
         bootloader_dma: cfg.bootloader_dma,
@@ -905,7 +897,36 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
         os_version: 0,
         cc_scratch_val: 0,
     };
-    bootstrap_riscv_os_early(host, &boot_args)?;
+    execute_gsp_boot_with_trigger(host, plan, cfg, cmdq_ring, msgq_ring, scratch, abi, |host| {
+        bootstrap_riscv_os_early(host, &boot_args)
+    })
+}
+
+/// [`execute_gsp_boot`] with the RISC-V start supplied by `trigger`: the CPU sequencer's
+/// bootstrap (`execute_gsp_boot_with_abi`), or the SEC2 booter of `gpu::gsp_hsfw` on a
+/// GA102 booted from HS. `trigger` runs after the CPU-owned queue pointers are reset.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_gsp_boot_with_trigger<H: SequencerHost>(
+    host: &mut H,
+    plan: GspBootPlan,
+    cfg: &GspBootConfig,
+    cmdq_ring: &mut [u8],
+    msgq_ring: &mut [u8],
+    scratch: &mut [u8],
+    abi: GspAbiVersion,
+    trigger: impl FnOnce(&mut H) -> Result<(), NvStatus>,
+) -> Result<GspBootOutcome, NvStatus> {
+    if cfg.ring_pages < 2 || scratch.len() < MSG_PAGE_BYTES {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let mut indices = RingIndices::new(cfg.ring_pages);
+
+    // 1. Reset CPU-owned queue pointers, then start the RISC-V core (GA10x/AD10x:
+    //    MAILBOX0/1 + FALCON_OS; GH100/GB10x/GB20x: MAILBOX0/1 + BCR + CPUCTL).
+    host.write32(NV_PGSP_QUEUE_HEAD_0, 0)?;
+    host.write32(NV_PGSP_MSGQ_TAIL_0, 0)?;
+    trigger(host)?;
 
     let send_boot_rpc = |host: &mut H,
                          indices: &mut RingIndices,

@@ -7,7 +7,9 @@
 //!
 //! Waits spend the C's microsecond budgets through [`HsBootHost::delay_us`].
 
+use crate::gpu::gsp_boot::riscv_reg::{NV_PFB_PRI_MMU_WPR2_ADDR_HI, NV_PGSP_FALCON_OS};
 use crate::gpu::gsp_boot_images::HsFalconImage;
+use crate::gpu::gsp_fwsec::verify_frts_wpr2;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -333,10 +335,71 @@ pub fn hsfw_boot(
     Ok(out)
 }
 
+/// `fwsec_frts`: runs the VBIOS FWSEC (patched with its FRTS command, `gsp_fwsec`) on the
+/// GSP Falcon when WPR2 is not up yet, then checks the FRTS result: no error in the
+/// scratch register and WPR2 at the FRTS offset (`verify_frts_wpr2`).
+pub fn fwsec_frts(
+    io: &mut impl HsBootHost,
+    fw: &HsFalconImage,
+    load: LoadBuffer<'_>,
+    frts_offset: u64,
+) -> Result<(), NvStatus> {
+    if io.read32(NV_PFB_PRI_MMU_WPR2_ADDR_HI)? != 0 {
+        return Err(NvStatus::STATE_IN_USE);
+    }
+    hsfw_boot(
+        io,
+        GSP_FLCN,
+        fw,
+        load,
+        Mailboxes {
+            mbox0: Some(0),
+            mbox1: None,
+        },
+        0,
+    )?;
+    verify_frts_wpr2(io, frts_offset)
+}
+
+/// `gsp_reset_riscv`: the GSP Falcon's engine reset, then its RISC-V core selected
+/// (`RV + 0x668` = 0x111), where the booter's bootloader runs.
+pub fn gsp_reset_riscv(io: &mut impl HsBootHost) -> Result<(), NvStatus> {
+    flcn_reset_eng(io, GSP_FLCN)?;
+    mask(io, GSP_FLCN, RV + 0x668, 0x111, 0x111)
+}
+
+/// The booter as the GSP-RM start on a GA102 booted from HS, the trigger of
+/// `gsp_transport::execute_gsp_boot_with_trigger`: the libos boot arguments' address in
+/// the GSP Falcon's mailboxes, the booter on SEC2 with the WPR meta address, the RISC-V
+/// bootloader's app version in `FALCON_OS`, and the RISC-V core active (`RV + 0x388` bit
+/// 7).
+pub fn booter_load(
+    io: &mut impl HsBootHost,
+    booter: &HsFalconImage,
+    load: LoadBuffer<'_>,
+    wpr_meta_addr: u64,
+    libos_args_addr: u64,
+    app_version: u32,
+) -> Result<(), NvStatus> {
+    wr(io, GSP_FLCN, 0x040, libos_args_addr as u32)?;
+    wr(io, GSP_FLCN, 0x044, (libos_args_addr >> 32) as u32)?;
+    let mbox = Mailboxes {
+        mbox0: Some(wpr_meta_addr as u32),
+        mbox1: Some((wpr_meta_addr >> 32) as u32),
+    };
+    hsfw_boot(io, SEC2_FLCN, booter, load, mbox, 0)?;
+    wr(io, GSP_FLCN, NV_PGSP_FALCON_OS - GSP_FLCN, app_version)?;
+    if rd(io, GSP_FLCN, RV + 0x388)? & 0x80 == 0 {
+        return Err(GENERIC);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
+    use crate::gpu::gsp_boot::riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_LO;
     use std::collections::BTreeMap;
     use std::vec;
     use std::vec::Vec;
@@ -352,6 +415,10 @@ mod tests {
         pub dma: Vec<(u32, u32, u32)>,
         pub writes: Vec<(u32, u32)>,
         halt_mbox0: Option<u32>,
+        /// FWSEC on the GSP Falcon raises WPR2 at this offset.
+        frts: Option<u64>,
+        /// The booter on SEC2 leaves the GSP's RISC-V core active.
+        riscv_active: bool,
         delayed_us: u32,
         reads: u32,
     }
@@ -379,13 +446,23 @@ mod tests {
                 0x118 => 0x2,
                 _ => self.regs.get(&at).copied().unwrap_or(0),
             };
-            // A started Falcon halts at once with its result in mailbox 0, or never
-            // halts when `halt_mbox0` is `None`.
-            if at == SEC2_FLCN + 0x100 && v & 2 != 0 {
+            // A started Falcon halts at once with its result in mailbox 0 (never
+            // when `halt_mbox0` is `None`); FWSEC on the GSP Falcon raises WPR2 at
+            // `frts`; the booter on SEC2 activates the GSP's RISC-V core.
+            let base = at & !0xfff;
+            if at == base + 0x100 && v & 2 != 0 {
                 if let Some(m0) = self.halt_mbox0 {
-                    self.set(SEC2_FLCN + 0x100, 0x12);
-                    self.set(SEC2_FLCN + 0x040, m0);
-                    self.set(SEC2_FLCN + 0x044, 0x5555_5555);
+                    self.set(base + 0x100, 0x12);
+                    self.set(base + 0x040, m0);
+                    self.set(base + 0x044, 0x5555_5555);
+                }
+                if base == GSP_FLCN {
+                    if let Some(frts) = self.frts {
+                        self.set(NV_PFB_PRI_MMU_WPR2_ADDR_LO, (frts >> 8) as u32);
+                        self.set(NV_PFB_PRI_MMU_WPR2_ADDR_HI, (frts >> 28) as u32);
+                    }
+                } else if base == SEC2_FLCN && self.riscv_active {
+                    self.set(GSP_FLCN + RV + 0x388, 0x80);
                 }
             }
             Ok(v)
@@ -599,6 +676,124 @@ mod tests {
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(io.dma.is_empty());
+    }
+
+    #[test]
+    fn fwsec_frts_boots_the_gsp_falcon_unless_wpr2_is_up() {
+        let fw = image(&BYTES);
+        let mut load = load(&fw, load_buffer_len(&fw));
+        let frts = 0x2_1000_0000_u64;
+
+        // WPR2 already up: refused before any register is touched.
+        let mut io = Fake::new(Some(0));
+        io.set(NV_PFB_PRI_MMU_WPR2_ADDR_HI, 0x2);
+        assert_eq!(
+            fwsec_frts(
+                &mut io,
+                &fw,
+                LoadBuffer {
+                    addr: 0,
+                    bytes: &mut load
+                },
+                frts
+            ),
+            Err(NvStatus::STATE_IN_USE)
+        );
+        assert_eq!(
+            io.regs.keys().collect::<Vec<_>>(),
+            vec![&0, &NV_PFB_PRI_MMU_WPR2_ADDR_HI]
+        );
+
+        // The FRTS run raises WPR2 at the FRTS offset.
+        let mut io = Fake::new(Some(0));
+        io.frts = Some(frts);
+        fwsec_frts(
+            &mut io,
+            &fw,
+            LoadBuffer {
+                addr: 0,
+                bytes: &mut load,
+            },
+            frts,
+        )
+        .unwrap();
+        assert!(io.writes.contains(&(GSP_FLCN + 0x040, 0)));
+        assert_eq!(io.dma.len(), 4);
+
+        // WPR2 somewhere else than asked for.
+        let mut io = Fake::new(Some(0));
+        io.frts = Some(frts + 0x10_0000);
+        assert_eq!(
+            fwsec_frts(
+                &mut io,
+                &fw,
+                LoadBuffer {
+                    addr: 0,
+                    bytes: &mut load
+                },
+                frts
+            ),
+            Err(GENERIC)
+        );
+    }
+
+    #[test]
+    fn booter_load_starts_the_riscv_core() {
+        let booter = image(&BYTES);
+        let mut load = load(&booter, load_buffer_len(&booter));
+        let start = |io: &mut Fake, bytes: &mut [u8]| {
+            booter_load(
+                io,
+                &booter,
+                LoadBuffer { addr: 0, bytes },
+                0x1_0000_0000,
+                0x2_0000_0000,
+                0x5800_0000,
+            )
+        };
+
+        // RISC-V stays inactive: the OS version is written, then refused.
+        let mut io = Fake::new(Some(0));
+        assert_eq!(start(&mut io, &mut load), Err(GENERIC));
+        assert!(io.writes.contains(&(GSP_FLCN + 0x080, 0x5800_0000)));
+
+        let mut io = Fake::new(Some(0));
+        io.riscv_active = true;
+        start(&mut io, &mut load).unwrap();
+        // The libos boot arguments in the GSP Falcon's mailboxes, then the booter on
+        // SEC2 with the WPR meta address, then the OS version.
+        let gsp = [
+            GSP_FLCN + 0x040,
+            GSP_FLCN + 0x044,
+            SEC2_FLCN + 0x040,
+            SEC2_FLCN + 0x044,
+            GSP_FLCN + 0x080,
+        ];
+        let written: Vec<(u32, u32)> = io
+            .writes
+            .iter()
+            .filter(|w| gsp.contains(&w.0))
+            .copied()
+            .collect();
+        assert_eq!(
+            written,
+            vec![
+                (GSP_FLCN + 0x040, 0),
+                (GSP_FLCN + 0x044, 2),
+                (SEC2_FLCN + 0x040, 0),
+                (SEC2_FLCN + 0x044, 1),
+                (GSP_FLCN + 0x080, 0x5800_0000)
+            ]
+        );
+        assert_eq!(io.dma.len(), 4);
+    }
+
+    #[test]
+    fn reset_riscv_selects_the_core() {
+        let mut io = Fake::new(Some(0));
+        gsp_reset_riscv(&mut io).unwrap();
+        assert_eq!(io.regs[&(GSP_FLCN + RV + 0x668)], 0x111);
+        assert_eq!(io.delayed_us, 160);
     }
 
     #[test]
