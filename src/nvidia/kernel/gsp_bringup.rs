@@ -20,7 +20,7 @@
 //! - `_nv054924rm`: `UNLOADING_GUEST_DRIVER` v1 (`0x2f`)
 use crate::{
     dma::LinuxDma,
-    gpu::{GpuLease, LockedGpuRegisters},
+    gpu::{GpuLease, LockedGpuRegisters, PciIdentity},
 };
 use core::{ffi::c_void, mem, ptr, ptr::NonNull};
 use nv_rs_abi::NvStatus;
@@ -32,6 +32,11 @@ use nv_rs_core::{
             reset_gsp_falcon, reset_gsp_falcon_applies_to, GspFirmwareChipFamily, GspFwWprMeta,
             GspRadix3Layout, PageRun,
         },
+        gsp_boot_images::HsFalconImage,
+        gsp_fwsec::Vbios,
+        gsp_hsfw::{
+            booter_load, fwsec_frts, gsp_reset_riscv, load_buffer_len, HsBootHost, LoadBuffer,
+        },
         gsp_image,
         gsp_rpc::{
             event, func, ContinuationAssembler, DupObjectPayload, FreePayload, GspAbiVersion,
@@ -42,7 +47,9 @@ use nv_rs_core::{
             RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, UNLOADING_GUEST_DRIVER_V1_BYTES,
         },
         gsp_sequencer::SequencerHost,
-        gsp_transport::{self, GspBootConfig, RingIndices, PRIMARY_QUEUE_ID},
+        gsp_transport::{
+            self, GspBootConfig, GspBootOutcome, GspBootPlan, RingIndices, PRIMARY_QUEUE_ID,
+        },
         registers::RegisterIo,
     },
 };
@@ -67,6 +74,11 @@ const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 100_000;
 const GSP_RPC_POLL_ITERS: u32 = 100_000;
 const REG_PFB_CSTATUS: u32 = 0x0010_0ce0;
+/// BAR0 offset of the VBIOS ROM shadow and its size (`ga102_gsp.c` `vbios_load`).
+const VBIOS_SHADOW_OFFSET: u64 = 0x0030_0000;
+const VBIOS_SHADOW_BYTES: usize = 0x10_0000;
+/// PCI config dword whose bit 0 keeps the PROM shadow unreadable while set.
+const PCI_ROM_SHADOW_CONTROL: u32 = 0x50;
 const MAX_GSP_SESSIONS: usize = 8;
 
 const NOTE_GSP_STAGE: u32 = 0x4753_0001;
@@ -105,6 +117,24 @@ extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_read_config32(
+        pci: *mut c_void,
+        domain: u32,
+        bus: u32,
+        slot: u32,
+        function: u32,
+        offset: u32,
+        value: *mut u32,
+    ) -> i32;
+    fn nv_rs_pci_write_config32(
+        pci: *mut c_void,
+        domain: u32,
+        bus: u32,
+        slot: u32,
+        function: u32,
+        offset: u32,
+        value: u32,
+    ) -> i32;
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
     fn nv_rs_dyn_bar1_p2p() -> bool;
@@ -177,13 +207,26 @@ struct LoadedGspFirmware {
 
 impl LoadedGspFirmware {
     unsafe fn request(pci: *mut c_void, family: GspFirmwareChipFamily) -> Result<Self, i32> {
-        // One candidate per release the session's ABI is defined for: R580 has one,
-        // R620 has 620.70.06 and then 620.73.04. A host installs one of them, so the
-        // first path that loads wins; -ENOENT on a missing one is expected.
+        Self::request_releases(pci, |release| {
+            gsp_image::firmware_filename_cstr_for_release(family, release)
+        })
+    }
+
+    /// The GA102 boot-from-HS booter (`nvidia-rs/<release>/ga102/booter_load.bin`).
+    unsafe fn request_booter(pci: *mut c_void) -> Result<Self, i32> {
+        Self::request_releases(pci, gsp_image::booter_load_filename_cstr)
+    }
+
+    // One candidate per release the session's ABI is defined for: R580 has one,
+    // R620 has 620.70.06 and then 620.73.04. A host installs one of them, so the
+    // first path that loads wins; -ENOENT on a missing one is expected.
+    unsafe fn request_releases(
+        pci: *mut c_void,
+        name_for: impl Fn(gsp_image::GspFwRelease) -> Option<&'static [u8]>,
+    ) -> Result<Self, i32> {
         let mut last = -95;
         for release in gsp_image::releases_for_abi(gsp_abi()) {
-            let Some(name) = gsp_image::firmware_filename_cstr_for_release(family, *release)
-            else {
+            let Some(name) = name_for(*release) else {
                 continue;
             };
             let mut data = ptr::null();
@@ -265,6 +308,79 @@ impl Drop for HeapWorkspace {
     fn drop(&mut self) {
         let _ = unsafe { nv_rs_clock_store_free(self.0.as_ptr().cast()) };
     }
+}
+
+/// A C FFI return code as a `Result` (0 is success).
+fn errno(code: i32) -> Result<(), i32> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(code)
+    }
+}
+
+/// Process-context heap bytes from the clock-store allocator (`kvzalloc`).
+struct HeapBytes {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+impl HeapBytes {
+    fn allocate(len: usize) -> Result<Self, i32> {
+        let raw = unsafe { nv_rs_clock_store_alloc(len) }.cast::<u8>();
+        NonNull::new(raw).map(|ptr| Self { ptr, len }).ok_or(-12)
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for HeapBytes {
+    fn drop(&mut self) {
+        unsafe { nv_rs_clock_store_free(self.ptr.as_ptr().cast()) };
+    }
+}
+
+/// Reads the VBIOS ROM shadow into process-context memory: PCI config 0x50 bit 0 is
+/// cleared for the read and restored when it was set (`ga102_gsp.c` `vbios_load`).
+unsafe fn read_vbios(pci: *mut c_void, id: &PciIdentity) -> Result<HeapBytes, i32> {
+    let mut out = HeapBytes::allocate(VBIOS_SHADOW_BYTES)?;
+    let (domain, bus, slot, function) = (id.domain, u32::from(id.bus), u32::from(id.slot), u32::from(id.function));
+    let mut control = 0;
+    errno(nv_rs_pci_read_config32(
+        pci, domain, bus, slot, function, PCI_ROM_SHADOW_CONTROL, &mut control,
+    ))?;
+    let restore = control & 1;
+    if restore != 0 {
+        errno(nv_rs_pci_write_config32(pci, domain, bus, slot, function, PCI_ROM_SHADOW_CONTROL, control & !1))?;
+    }
+    let bytes = out.as_mut_slice();
+    let read = bytes
+        .chunks_exact_mut(4)
+        .enumerate()
+        .try_for_each(|(i, dst)| {
+            let mut v = 0;
+            match nv_rs_pci_read32(pci, VBIOS_SHADOW_OFFSET + (4 * i) as u64, &mut v) {
+                0 => {
+                    dst.copy_from_slice(&v.to_le_bytes());
+                    Ok(())
+                }
+                e => Err(e),
+            }
+        });
+    if restore != 0 {
+        errno(nv_rs_pci_write_config32(pci, domain, bus, slot, function, PCI_ROM_SHADOW_CONTROL, control))?;
+    }
+    read?;
+    Ok(out)
 }
 
 struct DmaBuffer {
@@ -574,6 +690,8 @@ struct KernelSequencerHost<'a> {
     dma: &'a mut LinuxDma,
     cmdq_dma: &'a DmaBuffer,
     msgq_dma: &'a DmaBuffer,
+    /// The buffer the next `gsp_hsfw::hsfw_boot` loads from, for `sync_load`.
+    load: Option<&'a DmaBuffer>,
 }
 
 impl RegisterIo for KernelSequencerHost<'_> {
@@ -618,6 +736,24 @@ impl SequencerHost for KernelSequencerHost<'_> {
     }
     fn core_op(&mut self, _op: u32) -> Result<(), NvStatus> {
         Ok(())
+    }
+}
+
+impl HsBootHost for KernelSequencerHost<'_> {
+    fn delay_us(&mut self, us: u32) {
+        unsafe { nv_rs_os_busy_us(us) };
+    }
+    fn sync_load(&mut self, addr: u64, bytes: &[u8]) -> Result<(), NvStatus> {
+        // Streaming DMA buffer: the whole image goes to the device before the Falcon's
+        // DMA reads it, the patched signature included.
+        let buffer = self
+            .load
+            .filter(|b| b.mapping.address == addr)
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        unsafe { self.dma.write_backing(&buffer.backing, 0, bytes) }.map_err(|_| NvStatus(0x40))?;
+        self.dma
+            .flush_backing(&buffer.backing)
+            .map_err(|_| NvStatus(0x40))
     }
 }
 
@@ -1633,6 +1769,161 @@ pub const fn is_gsp_rm_arch(boot_id: &BootId) -> bool {
     }
 }
 
+/// `T` on the process-context heap (the clock-store allocator), dropped in place.
+struct Heap<T>(NonNull<T>);
+
+impl<T> Heap<T> {
+    fn try_new(value: T) -> Result<Self, i32> {
+        let raw = unsafe { nv_rs_clock_store_alloc(mem::size_of::<T>()) }.cast::<T>();
+        let ptr = NonNull::new(raw).ok_or(-12)?;
+        unsafe { ptr.as_ptr().write(value) };
+        Ok(Self(ptr))
+    }
+}
+
+impl<T> core::ops::Deref for Heap<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl<T> core::ops::DerefMut for Heap<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl<T> Drop for Heap<T> {
+    fn drop(&mut self) {
+        unsafe {
+            self.0.as_ptr().drop_in_place();
+            nv_rs_clock_store_free(self.0.as_ptr().cast());
+        }
+    }
+}
+
+/// What a GA10x boot from HS adds to the GSP firmware (`gpu::gsp_hsfw`): the VBIOS
+/// ROM shadow with its FWSEC, the SEC2 booter, a zeroed load buffer for each, and the
+/// DMA buffers they are loaded from. Kept on the heap: `boot_gsp_rm` must stay under
+/// the module's 1024-byte stack bound.
+struct HsState {
+    vbios: HeapBytes,
+    booter: LoadedGspFirmware,
+    fwsec_load: HeapBytes,
+    booter_load: HeapBytes,
+    fwsec_dma: Option<DmaBuffer>,
+    booter_dma: Option<DmaBuffer>,
+}
+
+impl HsState {
+    /// Reads the ROM shadow and the booter; the DMA buffers come from `allocate_dma`.
+    unsafe fn read(pci: *mut c_void, lease: &GpuLease) -> Result<Self, i32> {
+        let vbios = read_vbios(pci, &lease.pci_identity()?)?;
+        let booter = LoadedGspFirmware::request_booter(pci)?;
+        let fwsec_load = HeapBytes::allocate(load_buffer_len(&fwsec_of(&vbios)?))?;
+        let booter_load = HeapBytes::allocate(load_buffer_len(&booter_of(&booter)?))?;
+        Ok(Self {
+            vbios,
+            booter,
+            fwsec_load,
+            booter_load,
+            fwsec_dma: None,
+            booter_dma: None,
+        })
+    }
+
+    fn allocate_dma(&mut self, dma: &mut LinuxDma) -> Result<(), i32> {
+        self.fwsec_dma = Some(DmaBuffer::allocate(dma, self.fwsec_load.len() as u64)?);
+        self.booter_dma = match DmaBuffer::allocate(dma, self.booter_load.len() as u64) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                self.release_dma(dma);
+                return Err(e);
+            }
+        };
+        Ok(())
+    }
+
+    /// Only once the Falcons are done with the buffers: after the boot, or after the
+    /// reset is confirmed (`stop_gsp_engine`).
+    fn release_dma(&mut self, dma: &mut LinuxDma) {
+        for buffer in [&mut self.fwsec_dma, &mut self.booter_dma] {
+            if let Some(b) = buffer.take() {
+                b.release(dma);
+            }
+        }
+    }
+}
+
+/// The VBIOS FWSEC, or `-22` when the ROM is not the layout the parsers accept.
+fn fwsec_of(vbios: &HeapBytes) -> Result<HsFalconImage<'_>, i32> {
+    Vbios::parse(vbios.as_slice())
+        .and_then(|v| v.fwsec())
+        .map_err(|_| -22)
+}
+
+/// The SEC2 booter, or `-22` when its container is not the expected one.
+fn booter_of(booter: &LoadedGspFirmware) -> Result<HsFalconImage<'_>, i32> {
+    HsFalconImage::parse_booter(booter.bytes()).map_err(|_| -22)
+}
+
+/// The GA10x boot from HS (`ga102_gsp_boot`): FWSEC-FRTS on the GSP Falcon, reset it
+/// into RISC-V, then the SEC2 booter as the start of the RM boot in place of the CPU
+/// sequencer.
+#[allow(clippy::too_many_arguments)]
+fn boot_from_hs<'a>(
+    host: &mut KernelSequencerHost<'a>,
+    hs: &'a mut HsState,
+    plan: GspBootPlan,
+    cfg: &GspBootConfig,
+    cmdq_ring: &mut [u8],
+    msgq_ring: &mut [u8],
+    scratch: &mut [u8],
+    frts_offset: u64,
+) -> Result<GspBootOutcome, i32> {
+    let fwsec_dma = hs.fwsec_dma.as_ref().ok_or(-22)?;
+    let booter_dma = hs.booter_dma.as_ref().ok_or(-22)?;
+    host.load = Some(fwsec_dma);
+    fwsec_frts(
+        host,
+        &fwsec_of(&hs.vbios)?,
+        LoadBuffer {
+            addr: fwsec_dma.mapping.address,
+            bytes: hs.fwsec_load.as_mut_slice(),
+        },
+        frts_offset,
+    )
+    .map_err(status_errno)?;
+    gsp_reset_riscv(host).map_err(status_errno)?;
+    host.load = Some(booter_dma);
+    let booter = booter_of(&hs.booter)?;
+    gsp_transport::execute_gsp_boot_with_trigger(
+        host,
+        plan,
+        cfg,
+        cmdq_ring,
+        msgq_ring,
+        scratch,
+        gsp_abi(),
+        |host| {
+            booter_load(
+                host,
+                &booter,
+                LoadBuffer {
+                    addr: booter_dma.mapping.address,
+                    bytes: hs.booter_load.as_mut_slice(),
+                },
+                cfg.wpr_meta_dma,
+                cfg.wpr_meta_dma,
+                0,
+            )
+        },
+    )
+    .map_err(status_errno)
+}
+
 /// Executes the Turing–Blackwell GSP-RM firmware loader and boot handshake pipeline:
 /// 1. Resolves architecture family & firmware filename (`gsp_tu10x.bin` / `gsp_ga10x.bin`).
 /// 2. Requests firmware via the Linux `request_firmware` C bridge (outside the register lock).
@@ -1683,8 +1974,23 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         }
     };
 
+    // GA10x boots from HS: the VBIOS FWSEC raises WPR2 and the SEC2 booter starts the
+    // RISC-V core, so the CPU sequencer never runs. The ROM shadow and the booter are
+    // read here, in the same sleepable context as the firmware.
+    let mut hs = if fw_family == GspFirmwareChipFamily::Ga10x {
+        Some(Heap::try_new(unsafe { HsState::read(pci, lease)? })?)
+    } else {
+        None
+    };
+
     let mut ws = HeapWorkspace::allocate()?;
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
+    if let Some(hs) = hs.as_mut() {
+        if let Err(e) = hs.allocate_dma(&mut dma) {
+            let _ = dma.close_in_place();
+            return Err(e);
+        }
+    }
     let wpr_dma = DmaBuffer::allocate(&mut dma, GSP_WPR_META_DMA_BYTES)?;
     let cmdq_dma = match DmaBuffer::allocate(&mut dma, GSP_RING_BYTES as u64) {
         Ok(b) => b,
@@ -1790,16 +2096,29 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             dma: &mut dma,
             cmdq_dma: &cmdq_dma,
             msgq_dma: &msgq_dma,
+            load: None,
         };
-        let outcome = gsp_transport::execute_gsp_boot(
-            &mut host,
-            plan,
-            &cfg,
-            &mut state.cmdq,
-            &mut state.msgq,
-            &mut state.scratch,
-        )
-        .map_err(status_errno)?;
+        let outcome = match hs.as_mut() {
+            Some(hs) => boot_from_hs(
+                &mut host,
+                hs,
+                plan,
+                &cfg,
+                &mut state.cmdq,
+                &mut state.msgq,
+                &mut state.scratch,
+                state.wpr_meta.frts_offset,
+            )?,
+            None => gsp_transport::execute_gsp_boot(
+                &mut host,
+                plan,
+                &cfg,
+                &mut state.cmdq,
+                &mut state.msgq,
+                &mut state.scratch,
+            )
+            .map_err(status_errno)?,
+        };
         drop(host);
         unsafe {
             nv_rs_bringup_note(pci, NOTE_GSP_SEQ_CMDS, outcome.sequencer_cmds_executed);
@@ -1812,6 +2131,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         Ok(outcome) if level >= 9 => {
             let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+            if let Some(hs) = hs.as_mut() {
+                hs.release_dma(&mut dma);
+            }
             if let Err(e) = pool.install(
                 gpu_id,
                 pci,
@@ -1884,6 +2206,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             // without a reset instead of leaking when the lock has been lost for good.
             if !bootstrap_begun || stop_gsp_engine(lease, family) {
                 let state = ws.as_mut();
+                if let Some(hs) = hs.as_mut() {
+                    hs.release_dma(&mut dma);
+                }
                 if let Some(b) = state.bootloader_dma.take() {
                     b.release(&mut dma);
                 }

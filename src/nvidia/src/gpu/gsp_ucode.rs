@@ -14,8 +14,13 @@
 //! copyright and permission notice that must accompany this image is kept with it in
 //! `licenses/gsp-rm-boot-tu10x-mit.txt`.
 //!
-//! Per-family images differ (GA102 is 24576 bytes, GH100 and GB10x are larger still),
-//! so only the families whose image is present here are accepted.
+//! The GA102 image is the production build of the same archive at that tag
+//! (`g_gsprm_skbl_prod_libos3_ga102_riscv_image.bin`, 24576 bytes, descriptor version 5 with
+//! monitorDataOffset 0x800 and monitorCodeOffset 0x1800); its notice is kept in
+//! `licenses/gsp-rm-boot-ga10x-mit.txt`.
+//!
+//! Per-family images differ (GH100 and GB10x are larger still), so only the families
+//! whose image is present here are accepted.
 
 use crate::gpu::gsp_boot::GspFirmwareChipFamily;
 
@@ -41,11 +46,20 @@ const TU10X: GspBootUcode = GspBootUcode {
     version: 4,
 };
 
+const GA10X: GspBootUcode = GspBootUcode {
+    image: include_bytes!("ucode/gsp_rm_boot_ga10x.bin"),
+    code_offset: 0x1800,
+    data_offset: 0x800,
+    manifest_offset: 0,
+    version: 5,
+};
+
 /// Returns the bootloader ucode for a firmware family, or `None` when this tree does
 /// not carry that family's image yet.
 pub const fn bootloader_for(family: GspFirmwareChipFamily) -> Option<GspBootUcode> {
     match family {
         GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x => Some(TU10X),
+        GspFirmwareChipFamily::Ga10x => Some(GA10X),
         _ => None,
     }
 }
@@ -69,10 +83,25 @@ mod tests {
     }
 
     #[test]
+    fn ampere_bootloader_matches_580_bindata() {
+        let u = bootloader_for(GspFirmwareChipFamily::Ga10x).unwrap();
+        assert_eq!(u.image.len(), 24576);
+        assert_eq!(u.version, 5);
+        assert_eq!(
+            (u.code_offset, u.data_offset, u.manifest_offset),
+            (0x1800, 0x800, 0)
+        );
+        // First bytes of the decoded `g_gsprm_skbl_prod_libos3_ga102_riscv_image.bin`.
+        assert_eq!(
+            &u.image[..8],
+            &[0x8a, 0xaa, 0xf9, 0x34, 0x1a, 0xd7, 0x4b, 0xba]
+        );
+    }
+
+    #[test]
     fn families_without_a_bundled_image_are_reported_unsupported() {
         for f in [
             GspFirmwareChipFamily::Ga100,
-            GspFirmwareChipFamily::Ga10x,
             GspFirmwareChipFamily::Ad10x,
             GspFirmwareChipFamily::Gh100,
             GspFirmwareChipFamily::Gb10x,

@@ -1,0 +1,31 @@
+SPDX-FileCopyrightText: Copyright (c) 2016-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: MIT
+
+This notice covers src/nvidia/src/gpu/ucode/gsp_rm_boot_ga10x.bin: the 24576-byte
+GA102 GSP-RM boot ucode image (the production build,
+kernel/inc/gsprm/bin/g_gsprm_skbl_prod_libos3_ga102_riscv_image.bin) taken from the
+MIT-licensed open-kernel source at tag 580.178.04, where
+src/nvidia/generated/g_bindata_kgspGetBinArchiveGspRmBoot_GA102.c stores it
+deflate-compressed. The same bytes are the image portion (offset 108, 24576 bytes) of
+nvidia-rs/ga102/bootloader.bin in the 580.178.04 .run package. Its
+RM_RISCV_UCODE_DESC580 there reports version 5, appVersion 0, manifestOffset 0,
+monitorDataOffset 0x800 and monitorCodeOffset 0x1800.
+It is not NVIDIA proprietary firmware and is not taken from gsp_ga10x.bin.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

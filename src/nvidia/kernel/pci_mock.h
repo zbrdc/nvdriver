@@ -62,6 +62,12 @@ static int pci_read_config_dword(struct pci_dev*p,unsigned int offset,u32*value)
  assert(p==lookup_device&&offset<=0xffc&&!(offset&3));config_reads++;
  *value=config_read_error?UINT32_MAX:config_space[offset/4];return config_read_error;
 }
+static int config_write_error;
+static int pci_write_config_dword(struct pci_dev*p,unsigned int offset,u32 value){
+ assert(p==lookup_device&&offset<=0xffc&&!(offset&3));
+ if(config_write_error)return config_write_error;
+ config_space[offset/4]=value;return 0;
+}
 static unsigned long pci_resource_flags(struct pci_dev*p,int bar){(void)bar;return p->flags;}
 static resource_size_t pci_resource_start(struct pci_dev*p,int bar){(void)bar;return p->start;}
 static resource_size_t pci_resource_len(struct pci_dev*p,int bar){(void)bar;return p->length;}

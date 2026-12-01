@@ -333,6 +333,26 @@ unlock:
     mutex_unlock(&p->access);
     return error;
 }
+int nv_rs_pci_write_config32(struct nv_rs_pci *p, u32 domain, u32 bus,
+                            u32 slot, u32 function, u32 offset, u32 value)
+{
+    struct pci_dev *target;
+    int error = 0;
+    if (!p || domain > INT_MAX || bus > 255 || slot > 31 || function > 7 ||
+        (offset & 3)) return -EINVAL;
+    if (offset > 0xffc) return -ERANGE;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) { error = -ENODEV; goto unlock; }
+    target = pci_get_domain_bus_and_slot((int)domain, bus, PCI_DEVFN(slot, function));
+    if (!target) { error = -ENOENT; goto unlock; }
+    if (pci_dev_is_disconnected(target)) error = -ENODEV;
+    else if (pci_write_config_dword(target, offset, value) != PCIBIOS_SUCCESSFUL)
+        error = -EIO;
+    pci_dev_put(target);
+unlock:
+    mutex_unlock(&p->access);
+    return error;
+}
 static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
 {
     int error = 0;

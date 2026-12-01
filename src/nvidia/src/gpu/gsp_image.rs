@@ -269,6 +269,16 @@ pub const fn firmware_filename_cstr_for_release(
     }
 }
 
+/// The NUL-terminated `request_firmware` path of the GA102 boot-from-HS booter
+/// (`nvidia-rs/<release>/ga102/booter_load.bin` in the `.run` package). Only 580.178.04:
+/// `gpu::gsp_boot_images` parses that release's containers.
+pub const fn booter_load_filename_cstr(release: GspFwRelease) -> Option<&'static [u8]> {
+    match release {
+        GspFwRelease::V580_178_04 => Some(b"nvidia-rs/580.178.04/ga102/booter_load.bin\0"),
+        _ => None,
+    }
+}
+
 /// Returns the Linux `request_firmware` relative path for `family` (580.178.04 compat).
 pub const fn firmware_filename(family: GspFirmwareChipFamily) -> Option<&'static str> {
     firmware_filename_for_abi(family, GspAbiVersion::R580)

@@ -70,7 +70,9 @@ impl RingIndices {
     }
 }
 
-fn copy_bytes(dst: &mut [u8], src: &[u8]) {
+/// Byte-wise, hidden from LLVM's memcpy idiom: a call would pull the weak
+/// `compiler_builtins` `memcpy` into the kernel module, through the GOT.
+pub(crate) fn copy_bytes(dst: &mut [u8], src: &[u8]) {
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d = core::hint::black_box(s);
     }
@@ -897,9 +899,16 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
         os_version: 0,
         cc_scratch_val: 0,
     };
-    execute_gsp_boot_with_trigger(host, plan, cfg, cmdq_ring, msgq_ring, scratch, abi, |host| {
-        bootstrap_riscv_os_early(host, &boot_args)
-    })
+    execute_gsp_boot_with_trigger(
+        host,
+        plan,
+        cfg,
+        cmdq_ring,
+        msgq_ring,
+        scratch,
+        abi,
+        |host| bootstrap_riscv_os_early(host, &boot_args),
+    )
 }
 
 /// [`execute_gsp_boot`] with the RISC-V start supplied by `trigger`: the CPU sequencer's

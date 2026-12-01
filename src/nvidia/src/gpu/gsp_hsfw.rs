@@ -37,6 +37,11 @@ pub const GENERIC: NvStatus = NvStatus(0xffff);
 pub trait HsBootHost: RegisterIo {
     /// Busy-waits `us` microseconds.
     fn delay_us(&mut self, us: u32);
+    /// Makes the load buffer at `addr`, just patched by `hsfw_boot`, visible to the
+    /// Falcon's DMA reads. Hosts whose buffer the device reads coherently need nothing.
+    fn sync_load(&mut self, _addr: u64, _bytes: &[u8]) -> Result<(), NvStatus> {
+        Ok(())
+    }
 }
 
 fn rd(io: &mut impl HsBootHost, base: u32, off: u32) -> Result<u32, NvStatus> {
@@ -282,7 +287,7 @@ pub fn hsfw_patch(
     let Some(src) = fw.signatures.get(sig..sig + sig_size) else {
         return Err(INVALID_DATA);
     };
-    dst.copy_from_slice(src);
+    crate::gpu::gsp_transport::copy_bytes(dst, src);
     Ok(())
 }
 
@@ -310,6 +315,7 @@ pub fn hsfw_boot(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     hsfw_patch(io, fw, load.bytes)?;
+    io.sync_load(load.addr, load.bytes)?;
     flcn_reset(io, base)?;
     mask(io, base, 0x624, 0x80, 0x80)?;
     wr(io, base, 0x10c, 0)?;

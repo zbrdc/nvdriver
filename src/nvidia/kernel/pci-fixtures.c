@@ -61,6 +61,13 @@ int main(void){
  for(unsigned int i=0;i<sizeof bad/sizeof bad[0];i++)CHECK(nv_rs_pci_read_config32(lease,bad[i][0],bad[i][1],bad[i][2],bad[i][3],0,&cfg)==-EINVAL);
  CHECK(lookup_calls==queries);CHECK(nv_rs_pci_read_config32(lease,0,0,0,0,0,NULL)==-EINVAL);
  CHECK(!mmio_reads&&!mmio_writes&&target.enables==0&&target.region==0&&target.mappings==0);
+ /* Config writes share the lookup and the outcome codes of the reads. */
+ config_write_error=0x87;config_space[0x50/4]=0x55;CHECK(nv_rs_pci_write_config32(lease,target.domain,target.bus,target.slot,target.function,0x50,0x1234)==-EIO&&config_space[0x50/4]==0x55);config_write_error=0;
+ CHECK(!nv_rs_pci_write_config32(lease,target.domain,target.bus,target.slot,target.function,0x50,0x1234)&&config_space[0x50/4]==0x1234);
+ CHECK(nv_rs_pci_write_config32(lease,target.domain,target.bus,target.slot,6,0x50,0)==-ENOENT);
+ CHECK(nv_rs_pci_write_config32(lease,target.domain,target.bus,target.slot,target.function,1,0)==-EINVAL);
+ CHECK(nv_rs_pci_write_config32(lease,target.domain,target.bus,target.slot,target.function,0x1000,0)==-ERANGE);
+ CHECK(target.references==1&&lookup_gets==lookup_puts);
  /* Looking up our own owned device balances its extra temporary reference too. */
  lookup_device=&p;CHECK(!nv_rs_pci_function_present(lease,0,0,0,0,&present)&&present);CHECK(p.references==2);
  lookup_device=NULL;
