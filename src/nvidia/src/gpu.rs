@@ -76,6 +76,7 @@ pub mod gr_zbc;
 pub mod gsp_boot;
 pub mod gsp_boot_images;
 pub mod gsp_fwsec;
+pub mod gsp_hsfw;
 pub mod gsp_image;
 pub mod gsp_live;
 pub mod gsp_rpc;
