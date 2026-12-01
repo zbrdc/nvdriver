@@ -199,6 +199,10 @@ pub fn select_signature_offset(
     }
     let mut sig_offset = 0u32;
     while (ucode_version_val & hs_sig_versions & 1) == 0 {
+        // The original accumulates in `NvU32`, which wraps; the checks after the loop are
+        // the ones it applies (`sigOffset >= signaturesTotalSize`, then `portSafeAddU32`),
+        // which are reproduced below. Checking the add here would diverge from 580 for
+        // inputs the original accepts.
         sig_offset = sig_offset.wrapping_add((hs_sig_versions & 1).wrapping_mul(sig_size));
         hs_sig_versions >>= 1;
         ucode_version_val >>= 1;
